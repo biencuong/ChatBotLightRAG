@@ -1,6 +1,7 @@
 from ..utils import verbose_debug, VERBOSE_DEBUG
 import os
 import logging
+import unicodedata
 
 from collections.abc import AsyncIterator
 
@@ -86,6 +87,31 @@ EMBEDDING_USE_BASE64: bool = os.getenv("EMBEDDING_USE_BASE64", "true").lower() i
     "1",
     "yes",
 )
+
+
+def _normalize_texts_for_openai_embedding(texts: list[str]) -> list[str]:
+    """Normalize Unicode so tokenization / transport stacks choke less on smart quotes.
+
+    Real documents (and some demo ``book.txt`` copies) use U+2018/U+2019-style
+    punctuation. A few combinations of Python versions and downstream libraries
+    surfaced ``UnicodeEncodeError`` / ASCII codec issues during embedding; NFC
+    plus ASCII apostrophe/quotes keeps semantics while staying boring for APIs.
+    """
+    trans = str.maketrans(
+        {
+            "\u2018": "'",
+            "\u2019": "'",
+            "\u201c": '"',
+            "\u201d": '"',
+        }
+    )
+    out: list[str] = []
+    for t in texts:
+        if not t:
+            out.append(t)
+            continue
+        out.append(unicodedata.normalize("NFC", t).translate(trans))
+    return out
 
 
 def _get_tiktoken_encoding_for_model(model: str) -> Any:
@@ -811,6 +837,7 @@ async def openai_embed(
         RateLimitError: If the OpenAI API rate limit is exceeded.
         APITimeoutError: If the OpenAI API request times out.
     """
+    texts = _normalize_texts_for_openai_embedding(list(texts))
     # Apply context-based prefixes if provided
     if context == "query" and query_prefix:
         texts = [query_prefix + text for text in texts]
