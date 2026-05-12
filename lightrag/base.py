@@ -4,7 +4,8 @@ from abc import ABC, abstractmethod
 from enum import Enum
 import os
 from dotenv import load_dotenv
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import (
     Any,
     Literal,
@@ -145,10 +146,18 @@ class QueryParam:
     history_turns: int = int(os.getenv("HISTORY_TURNS", str(DEFAULT_HISTORY_TURNS)))
     """Number of complete conversation turns (user-assistant pairs) to consider in the response context."""
 
+    # TODO(v1.5.0): remove model_func together with the override branches in
+    # operate.py (_warn_deprecated_query_model_func call sites) and the
+    # `model_func_override` path in utils.get_llm_cache_identity.
     model_func: Callable[..., object] | None = None
-    """Optional override for the LLM model function to use for this specific query.
-    If provided, this will be used instead of the global model function.
-    This allows using different models for different query modes.
+    """Deprecated optional override for the LLM model function.
+    Use role_llm_configs at initialization or LightRAG.aupdate_llm_role_config() /
+    LightRAG.update_llm_role_config() for runtime role LLM changes instead.
+    Kept for backward compatibility with direct Python callers.
+
+    Note: when set, the LLM cache key collapses to a single "override" identity,
+    so swapping the override across calls will reuse stale cached responses.
+    Use aupdate_llm_role_config() for cache-correct model swaps.
     """
 
     user_prompt: str | None = None
@@ -750,11 +759,16 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
 
 class DocStatus(str, Enum):
-    """Document processing status"""
+    """Document processing status.
+    Pipeline order: PENDING -> PARSING -> ANALYZING (optional) -> PROCESSING -> PROCESSED | FAILED.
+    PREPROCESSED is deprecated, kept for backward compatibility.
+    """
 
     PENDING = "pending"
-    PROCESSING = "processing"
-    PREPROCESSED = "preprocessed"
+    PARSING = "parsing"  # Phase 1: content extraction (parse_native/mineru/docling)
+    ANALYZING = "analyzing"  # Phase 2: multimodal analysis (VLM)
+    PROCESSING = "processing"  # Phase 3: entity/relation extraction
+    PREPROCESSED = "preprocessed"  # Deprecated: use ANALYZING in new pipeline
     PROCESSED = "processed"
     FAILED = "failed"
 
@@ -786,6 +800,18 @@ class DocProcessingStatus:
     metadata: dict[str, Any] = field(default_factory=dict)
     """Additional metadata"""
     multimodal_processed: bool | None = field(default=None, repr=False)
+    content_hash: str | None = None
+    """MD5 hash of the underlying document content (raw text or source file).
+
+    Used together with file_path basename for duplicate detection. Empty for
+    pending_parse records whose content has not been extracted yet.
+    """
+    canonical_basename: str | None = None
+    """Canonical (parser-hint stripped) basename used as the dedup index key.
+
+    Stored alongside the original ``file_path`` so backends can look records
+    up by ``abc.docx`` even when the user-visible name is ``abc.[native].docx``.
+    """
     """Internal field: indicates if multimodal processing is complete. Not shown in repr() but accessible for debugging."""
 
     def __post_init__(self):
@@ -809,6 +835,22 @@ class DocProcessingStatus:
 @dataclass
 class DocStatusStorage(BaseKVStorage, ABC):
     """Base class for document status storage"""
+
+    @staticmethod
+    def resolve_status_filter_values(
+        status_filter: DocStatus | None = None,
+        status_filters: list[DocStatus] | None = None,
+    ) -> set[str] | None:
+        """Normalize single- and multi-status filters into comparable values.
+
+        `status_filters` takes precedence over `status_filter`. Empty multi-status
+        filters are treated as no filter for backward-compatible request handling.
+        """
+        if status_filters:
+            return {status.value for status in status_filters}
+        if status_filter is not None:
+            return {status_filter.value}
+        return None
 
     @abstractmethod
     async def get_status_counts(self) -> dict[str, int]:
@@ -836,6 +878,7 @@ class DocStatusStorage(BaseKVStorage, ABC):
     async def get_docs_paginated(
         self,
         status_filter: DocStatus | None = None,
+        status_filters: list[DocStatus] | None = None,
         page: int = 1,
         page_size: int = 50,
         sort_field: str = "updated_at",
@@ -844,7 +887,8 @@ class DocStatusStorage(BaseKVStorage, ABC):
         """Get documents with pagination support
 
         Args:
-            status_filter: Filter by document status, None for all statuses
+            status_filter: Legacy single-status filter, ignored when status_filters is set
+            status_filters: Filter by multiple document statuses, None for all statuses
             page: Page number (1-based)
             page_size: Number of documents per page (10-200)
             sort_field: Field to sort by ('created_at', 'updated_at', 'id')
@@ -874,6 +918,91 @@ class DocStatusStorage(BaseKVStorage, ABC):
             Returns the same format as get_by_ids method
         """
 
+    async def get_doc_by_file_basename(
+        self, basename: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Get document by file basename (filename without directory).
+
+        Used for filename-based deduplication.  Comparison is performed
+        against the canonical (parser-hint stripped) basename, so callers may
+        pass either the original or the canonical form.  Backends that can
+        index by ``canonical_basename`` should override this for efficiency.
+        The default implementation scans all documents via
+        :meth:`get_docs_by_statuses`.
+
+        Args:
+            basename: The filename basename to search for (e.g. "report.pdf").
+
+        Returns:
+            (doc_id, doc_data) when a matching record exists, otherwise None.
+        """
+        if not basename:
+            return None
+        # Imported lazily to avoid a hard dependency at module-load time and
+        # because parser_routing already depends on lightrag.constants.
+        from lightrag.parser_routing import canonicalize_parser_hinted_basename
+
+        target = canonicalize_parser_hinted_basename(basename)
+        try:
+            docs = await self.get_docs_by_statuses(list(DocStatus))
+        except NotImplementedError:
+            raise
+        except Exception:
+            return None
+        for doc_id, doc in docs.items():
+            stored_canonical = (
+                doc.get("canonical_basename")
+                if isinstance(doc, dict)
+                else getattr(doc, "canonical_basename", None)
+            )
+            if not stored_canonical:
+                existing_path = (
+                    doc.get("file_path")
+                    if isinstance(doc, dict)
+                    else getattr(doc, "file_path", None)
+                )
+                if not existing_path:
+                    continue
+                stored_canonical = canonicalize_parser_hinted_basename(
+                    Path(str(existing_path)).name
+                )
+            if stored_canonical == target:
+                return doc_id, (doc if isinstance(doc, dict) else asdict(doc))
+        return None
+
+    async def get_doc_by_content_hash(
+        self, content_hash: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Get document by content_hash field.
+
+        Used for content-hash deduplication of full documents. Backends that
+        can index by content_hash should override this for efficiency. The
+        default implementation scans all documents via get_docs_by_statuses().
+
+        Args:
+            content_hash: The content hash value to search for.
+
+        Returns:
+            (doc_id, doc_data) when a matching record exists, otherwise None.
+        """
+        if not content_hash:
+            return None
+        try:
+            docs = await self.get_docs_by_statuses(list(DocStatus))
+        except NotImplementedError:
+            raise
+        except Exception:
+            return None
+        for doc_id, doc in docs.items():
+            existing_hash = (
+                doc.get("content_hash")
+                if isinstance(doc, dict)
+                else getattr(doc, "content_hash", None)
+            )
+            if existing_hash and existing_hash == content_hash:
+                return doc_id, (doc if isinstance(doc, dict) else asdict(doc))
+        return None
+
 
 class StoragesStatus(str, Enum):
     """Storages status"""
@@ -893,6 +1022,7 @@ class DeletionResult:
     message: str
     status_code: int = 200
     file_path: str | None = None
+    source_path: str | None = None
 
 
 # Unified Query Result Data Structures for Reference List Support

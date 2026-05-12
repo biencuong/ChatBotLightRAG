@@ -6,6 +6,8 @@ different parts of the LightRAG system. Centralizing these values ensures
 consistency and makes maintenance easier.
 """
 
+from typing import Literal, TypeAlias
+
 # Default values for server settings
 DEFAULT_WOKERS = 2
 DEFAULT_MAX_GRAPH_NODES = 1000
@@ -14,6 +16,10 @@ DEFAULT_MAX_GRAPH_NODES = 1000
 DEFAULT_SUMMARY_LANGUAGE = "English"  # Default language for document processing
 DEFAULT_MAX_GLEANING = 1
 DEFAULT_ENTITY_NAME_MAX_LENGTH = 256
+
+# Per-response output limits for entity extraction prompts
+DEFAULT_MAX_EXTRACTION_RECORDS = 100
+DEFAULT_MAX_EXTRACTION_ENTITIES = 40
 
 # Number of description fragments to trigger LLM summary
 DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE = 8
@@ -25,21 +31,6 @@ DEFAULT_SUMMARY_LENGTH_RECOMMENDED = 600
 DEFAULT_SUMMARY_CONTEXT_SIZE = 12000
 # Maximum token size allowed for entity extraction input context
 DEFAULT_MAX_EXTRACT_INPUT_TOKENS = 20480
-# Default entities to extract if ENTITY_TYPES is not specified in .env
-DEFAULT_ENTITY_TYPES = [
-    "Person",
-    "Creature",
-    "Organization",
-    "Location",
-    "Event",
-    "Concept",
-    "Method",
-    "Content",
-    "Data",
-    "Artifact",
-    "NaturalObject",
-]
-
 # Separator for: description, source_id and relation-key fields(Can not be changed after data inserted)
 GRAPH_FIELD_SEP = "<SEP>"
 
@@ -89,6 +80,167 @@ DEFAULT_TEMPERATURE = 1.0
 DEFAULT_MAX_ASYNC = 4  # Default maximum async operations
 DEFAULT_MAX_PARALLEL_INSERT = 2  # Default maximum parallel insert operations
 
+# Chunker defaults — i18n-aware so Chinese / mixed-language documents
+# split correctly out of the box.  Override per deployment via
+# CHUNK_R_SEPARATORS / CHUNK_V_SENTENCE_SPLIT_REGEX env vars.
+#
+# DEFAULT_R_SEPARATORS: cascade tried by langchain RecursiveCharacterTextSplitter.
+# Order matters — strongest boundary first: paragraph (\n\n) > line (\n) >
+# Chinese sentence-end (。！？) > Chinese semi-clause (；，) > space > char.
+# English sentence-ending punctuation (.?!) is intentionally NOT included
+# because RecursiveCharacterTextSplitter does literal-string splitting, so
+# "." would also split numerals (``0.95``) and abbreviations (``e.g.``).
+# The English path falls through space / char as before.
+DEFAULT_R_SEPARATORS: tuple[str, ...] = (
+    "\n\n",
+    "\n",
+    "。",
+    "！",
+    "？",
+    "；",
+    "，",
+    " ",
+    "",
+)
+# DEFAULT_SENTENCE_SPLIT_REGEX: pattern fed to langchain SemanticChunker.
+# Two alternates so the English branch keeps its ``\s+`` requirement
+# (avoiding ``0.95`` mid-token splits) while the Chinese branch matches
+# bare ``。？！`` (CJK has no inter-sentence whitespace).
+DEFAULT_SENTENCE_SPLIT_REGEX = r"(?<=[.?!])\s+|(?<=[。？！])"
+
+# LightRAG Document pipeline
+FULL_DOCS_FORMAT_RAW = "raw"  # content in full_docs["content"]
+FULL_DOCS_FORMAT_LIGHTRAG = "lightrag"  # content in LightRAG Document files
+FULL_DOCS_FORMAT_PENDING_PARSE = (
+    "pending_parse"  # file saved but not yet parsed; parse_native will read from disk
+)
+# Marker prefix for full_docs.content when format=lightrag.
+# Per docs/FileProcessingConfiguration-zh.md, the content is "{{LRdoc}}" + a
+# leading summary of the parsed document so paginated APIs can show a real
+# preview without loading the full LightRAG Document file.
+LIGHTRAG_DOC_CONTENT_PREFIX = "{{LRdoc}}"
+PARSER_ENGINE_LEGACY = "legacy"
+PARSER_ENGINE_NATIVE = "native"
+PARSER_ENGINE_MINERU = "mineru"
+PARSER_ENGINE_DOCLING = "docling"
+SUPPORTED_PARSER_ENGINES = frozenset(
+    {
+        PARSER_ENGINE_LEGACY,
+        PARSER_ENGINE_NATIVE,
+        PARSER_ENGINE_MINERU,
+        PARSER_ENGINE_DOCLING,
+    }
+)
+PARSER_ENGINE_SUFFIX_CAPABILITIES = {
+    PARSER_ENGINE_LEGACY: frozenset(
+        {
+            "txt",
+            "md",
+            "mdx",
+            "pdf",
+            "docx",
+            "pptx",
+            "xlsx",
+            "rtf",
+            "odt",
+            "tex",
+            "epub",
+            "html",
+            "htm",
+            "csv",
+            "json",
+            "xml",
+            "yaml",
+            "yml",
+            "log",
+            "conf",
+            "ini",
+            "properties",
+            "sql",
+            "bat",
+            "sh",
+            "c",
+            "h",
+            "cpp",
+            "hpp",
+            "py",
+            "java",
+            "js",
+            "ts",
+            "swift",
+            "go",
+            "rb",
+            "php",
+            "css",
+            "scss",
+            "less",
+        }
+    ),
+    PARSER_ENGINE_NATIVE: frozenset({"docx"}),
+    PARSER_ENGINE_MINERU: frozenset({"pdf", "docx", "pptx", "xlsx"}),
+    PARSER_ENGINE_DOCLING: frozenset(
+        {
+            "pdf",
+            "docx",
+            "pptx",
+            "xlsx",
+            "md",
+            "html",
+            "xhtml",
+            "png",
+            "jpg",
+            "jpeg",
+            "tiff",
+            "webp",
+            "bmp",
+        }
+    ),
+}
+PARSED_DIR_NAME = "__parsed__"  # Dir for parsed files (renamed from __enqueued__)
+
+# Per-file processing options carried by filename hints / LIGHTRAG_PARSER rules.
+# See docs/FileProcessingConfiguration-zh.md for the full specification.
+PROCESS_OPTION_IMAGES = "i"  # Enable VLM analysis for drawings/images
+PROCESS_OPTION_TABLES = "t"  # Enable VLM analysis for tables
+PROCESS_OPTION_EQUATIONS = "e"  # Enable VLM analysis for equations
+PROCESS_OPTION_SKIP_KG = "!"  # Skip entity/relation extraction (no KG build)
+ProcessChunkingOption: TypeAlias = Literal["F", "R", "V", "P"]
+PROCESS_OPTION_CHUNK_FIXED: ProcessChunkingOption = (
+    "F"  # Fixed-length / separator chunking (default)
+)
+PROCESS_OPTION_CHUNK_RECURSIVE: ProcessChunkingOption = (
+    "R"  # Recursive semantic chunking
+)
+PROCESS_OPTION_CHUNK_VECTOR: ProcessChunkingOption = (
+    "V"  # Vector-driven semantic chunking
+)
+PROCESS_OPTION_CHUNK_PARAGRAH: ProcessChunkingOption = (
+    "P"  # Paragrah-driven semantic chunking
+)
+
+PROCESS_OPTION_CHUNK_CHARS: frozenset[ProcessChunkingOption] = frozenset(
+    {
+        PROCESS_OPTION_CHUNK_FIXED,
+        PROCESS_OPTION_CHUNK_RECURSIVE,
+        PROCESS_OPTION_CHUNK_VECTOR,
+        PROCESS_OPTION_CHUNK_PARAGRAH,
+    }
+)
+SUPPORTED_PROCESS_OPTIONS = frozenset(
+    {
+        PROCESS_OPTION_IMAGES,
+        PROCESS_OPTION_TABLES,
+        PROCESS_OPTION_EQUATIONS,
+        PROCESS_OPTION_SKIP_KG,
+        PROCESS_OPTION_CHUNK_FIXED,
+        PROCESS_OPTION_CHUNK_RECURSIVE,
+        PROCESS_OPTION_CHUNK_VECTOR,
+        PROCESS_OPTION_CHUNK_PARAGRAH,
+    }
+)
+
+DEFAULT_MAX_PARALLEL_ANALYZE = 2  # Multimodal analysis (VLM) concurrency
+
 # Embedding configuration defaults
 DEFAULT_EMBEDDING_FUNC_MAX_ASYNC = 8  # Default max async for embedding functions
 DEFAULT_EMBEDDING_BATCH_NUM = 10  # Default batch size for embedding computations
@@ -99,6 +251,12 @@ DEFAULT_TIMEOUT = 300
 # Default llm and embedding timeout
 DEFAULT_LLM_TIMEOUT = 180
 DEFAULT_EMBEDDING_TIMEOUT = 30
+
+# Rerank async / timeout defaults
+# Concurrency falls back to base MAX_ASYNC when env unset; timeout has its own
+# default since reranker calls are typically much faster than full LLM generation.
+DEFAULT_RERANK_MAX_ASYNC = DEFAULT_MAX_ASYNC
+DEFAULT_RERANK_TIMEOUT = 30
 
 # Logging configuration defaults
 DEFAULT_LOG_MAX_BYTES = 10485760  # Default 10MB
