@@ -65,6 +65,61 @@ def _sanitize_index_name(name: str) -> str:
     return sanitized
 
 
+# HTTP statuses that indicate a transient failure where retrying makes sense:
+# request timeout, rate limit, and the standard 5xx server-error range.
+# A missing status (None) typically means a network or parse error before the
+# server responded, which is also retriable.
+_RETRYABLE_BULK_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _extract_bulk_failed_ids(
+    failed: list[Any] | None,
+) -> tuple[set[str], set[str]]:
+    """Split an opensearch-py bulk ``failed`` list into retryable / dead ids.
+
+    ``async_bulk(raise_on_error=False)`` returns ``(success, failed)`` where
+    ``failed`` is a list of per-action error dicts shaped like::
+
+        {"index":  {"_id": "...", "status": 500, "error": {...}}}
+        {"delete": {"_id": "...", "status": 404, ...}}
+        {"create": {"_id": "...", "status": 409, ...}}
+
+    Returns ``(retryable, non_retryable)``:
+      * ``retryable``     — transient statuses where a future flush should
+        try again (408 / 429 / 5xx, plus a missing status which usually
+        means a network-level failure before the server responded).
+      * ``non_retryable`` — permanent statuses (most 4xx, mapping errors,
+        etc.) where retrying would just spin forever. ``404`` on a delete
+        is treated as success-equivalent and dropped from both sets.
+
+    Unrecognised or malformed entries are skipped so a stray dict shape
+    never crashes the flush path.
+    """
+    retryable: set[str] = set()
+    non_retryable: set[str] = set()
+    if not failed:
+        return retryable, non_retryable
+    for entry in failed:
+        if not isinstance(entry, dict):
+            continue
+        for op_name, op_payload in entry.items():
+            if not isinstance(op_payload, dict):
+                continue
+            doc_id = op_payload.get("_id")
+            if not isinstance(doc_id, str):
+                continue
+            status = op_payload.get("status")
+            # Deleting a missing doc is not a real failure -- the row is
+            # already gone, so we don't carry it forward on every flush.
+            if op_name == "delete" and status == 404:
+                continue
+            if status is None or status in _RETRYABLE_BULK_STATUSES:
+                retryable.add(doc_id)
+            else:
+                non_retryable.add(doc_id)
+    return retryable, non_retryable
+
+
 # Detected at first connection; True when OpenSearch >= 3.3.0.
 _shard_doc_supported: bool | None = None
 
@@ -2630,6 +2685,12 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             )
         self.cosine_better_than_threshold = cosine_threshold
         self._max_batch_size = self.global_config["embedding_batch_num"]
+        # Pending writes are flushed via _flush_pending_vector_ops() during
+        # index_done_callback() / finalize(). This batches many small upsert()
+        # invocations into a single async_bulk roundtrip. See issue #2785.
+        self._pending_vector_docs: dict[str, dict[str, Any]] = {}
+        self._pending_vector_deletes: set[str] = set()
+        self._flush_lock = asyncio.Lock()
 
     async def initialize(self):
         """Initialize client and create k-NN vector index."""
@@ -2740,17 +2801,29 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
 
     async def finalize(self):
         """Release the OpenSearch client connection."""
-        if self.client is not None:
-            await ClientManager.release_client(self.client)
-            self.client = None
+        try:
+            await self._flush_pending_vector_ops()
+        finally:
+            if self.client is not None:
+                await ClientManager.release_client(self.client)
+                self.client = None
 
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
-        """Generate embeddings and upsert vectors in batches."""
+        """Generate embeddings and buffer vector docs for batched flush.
+
+        Docs are buffered in ``self._pending_vector_docs`` and flushed in a
+        single ``async_bulk`` call during ``index_done_callback()`` /
+        ``finalize()``. This is a behavioral change relative to per-call
+        ``async_bulk``: writes are not durable in OpenSearch until the next
+        flush, which matches the contract used by other LightRAG storage
+        backends ("changes will be persisted during the next
+        index_done_callback").
+        """
         if not data:
             return
         await self._ensure_index_ready()
         logger.debug(
-            f"[{self.workspace}] Upserting {len(data)} vectors to {self.namespace}"
+            f"[{self.workspace}] Buffering {len(data)} vectors for {self.namespace}"
         )
         current_time = int(time.time())
 
@@ -2774,37 +2847,164 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             *[self.embedding_func(batch, context="document") for batch in batches]
         )
         embeddings = np.concatenate(embeddings_list)
-        assert len(embeddings) == len(
-            list_data
-        ), f"Embedding count mismatch: expected {len(list_data)}, got {len(embeddings)}"
+        assert len(embeddings) == len(list_data), (
+            f"Embedding count mismatch: expected {len(list_data)}, got {len(embeddings)}"
+        )
         for i, doc in enumerate(list_data, start=1):
             doc["vector"] = embeddings[i - 1].tolist()
             await _cooperative_yield(i)
 
-        actions = []
-        for i, doc in enumerate(list_data, start=1):
-            actions.append(
-                {
-                    "_op_type": "index",
-                    "_index": self._index_name,
-                    "_id": doc["_id"],
-                    "_source": {k: v for k, v in doc.items() if k != "_id"},
-                }
-            )
-            await _cooperative_yield(i)
-        try:
-            # No per-operation refresh: immediate reads use ID-based mget (translog),
-            # k-NN search visibility is guaranteed after index_done_callback() batch refresh.
-            success, failed = await helpers.async_bulk(
-                self.client, actions, raise_on_error=False
-            )
-            if failed:
-                logger.warning(
-                    f"[{self.workspace}] {len(failed)} vectors failed to upsert"
+        # Buffer: an upsert overrides a pending delete on the same id.
+        for doc in list_data:
+            doc_id = doc["_id"]
+            self._pending_vector_deletes.discard(doc_id)
+            self._pending_vector_docs[doc_id] = {
+                k: v for k, v in doc.items() if k != "_id"
+            }
+
+    async def _flush_pending_vector_ops(self) -> None:
+        """Flush buffered vector upserts and deletes via a single async_bulk call.
+
+        Concurrency contract: ``upsert`` / ``delete`` mutate the pending
+        buffers without taking ``_flush_lock`` so they don't block while a
+        flush is in flight. To stay race-free this method snapshots the
+        live buffers and atomically swaps in fresh empty containers
+        *inside the lock, before any await*. Concurrent ``upsert`` /
+        ``delete`` calls during the awaits below then write into the new
+        buffers and survive the flush. The post-bulk reset only touches
+        the snapshot -- newly-buffered writes are never dropped.
+
+        On failure the snapshot is merged back into the live buffers, but
+        only for ids that have not been superseded by a newer write
+        (a pending delete shadows a retried upsert; a pending upsert
+        shadows a retried delete). Non-retryable bulk failures (most
+        4xx, e.g. mapping errors) are logged and dropped from both sets
+        so they don't loop forever.
+        """
+        async with self._flush_lock:
+            if not self._pending_vector_docs and not self._pending_vector_deletes:
+                return
+            if self.client is None:
+                return
+
+            # Snapshot then atomically swap in fresh empty buffers. Concurrent
+            # upsert / delete calls during the await chain below now mutate
+            # the new buffers; the snapshot is private to this flush.
+            pending_docs_snap = self._pending_vector_docs
+            pending_deletes_snap = self._pending_vector_deletes
+            self._pending_vector_docs = {}
+            self._pending_vector_deletes = set()
+
+            try:
+                await self._ensure_index_ready()
+            except OpenSearchException:
+                # Couldn't even prepare the index; nothing was sent. Push
+                # the snapshot back into the live buffers so the next flush
+                # gets another shot, respecting any newer writes.
+                self._merge_back_snapshot(
+                    pending_docs_snap, pending_deletes_snap, retryable=None
                 )
-        except OpenSearchException as e:
-            logger.error(f"[{self.workspace}] Error upserting vectors: {e}")
-            raise
+                raise
+
+            actions: list[dict[str, Any]] = []
+            for doc_id in pending_deletes_snap:
+                actions.append(
+                    {
+                        "_op_type": "delete",
+                        "_index": self._index_name,
+                        "_id": doc_id,
+                    }
+                )
+            for doc_id, source in pending_docs_snap.items():
+                actions.append(
+                    {
+                        "_op_type": "index",
+                        "_index": self._index_name,
+                        "_id": doc_id,
+                        "_source": source,
+                    }
+                )
+
+            try:
+                # No per-operation refresh: search visibility is established
+                # by the refresh in index_done_callback().
+                success, failed = await helpers.async_bulk(
+                    self.client, actions, raise_on_error=False
+                )
+            except OpenSearchException as e:
+                logger.error(
+                    f"[{self.workspace}] Error flushing vector ops "
+                    f"(upserts={len(pending_docs_snap)}, "
+                    f"deletes={len(pending_deletes_snap)}): {e}"
+                )
+                # The bulk call did not return per-doc statuses, so we
+                # cannot tell which actions persisted. Treat every snapshot
+                # entry as retryable; OpenSearch index ops are idempotent on
+                # _id and a re-deleted missing doc is filtered as 404.
+                self._merge_back_snapshot(
+                    pending_docs_snap, pending_deletes_snap, retryable=None
+                )
+                raise
+
+            retryable_ids, non_retryable_ids = _extract_bulk_failed_ids(failed)
+            if retryable_ids:
+                self._merge_back_snapshot(
+                    pending_docs_snap,
+                    pending_deletes_snap,
+                    retryable=retryable_ids,
+                )
+                logger.warning(
+                    f"[{self.workspace}] {len(retryable_ids)} vector ops will "
+                    f"retry on the next flush (transient failure)"
+                )
+            if non_retryable_ids:
+                logger.warning(
+                    f"[{self.workspace}] {len(non_retryable_ids)} vector ops "
+                    f"failed permanently and were dropped (non-retryable status)"
+                )
+            logger.debug(
+                f"[{self.workspace}] Flushed vector ops: {success} ok, "
+                f"retry={len(retryable_ids)}, dropped={len(non_retryable_ids)}"
+            )
+
+    def _merge_back_snapshot(
+        self,
+        docs_snap: dict[str, dict[str, Any]],
+        deletes_snap: set[str],
+        retryable: set[str] | None,
+    ) -> None:
+        """Re-add snapshot entries to the live buffers without overwriting a
+        newer concurrent write.
+
+        ``retryable`` selects which ids to merge back:
+          * ``None``     — merge everything (caller could not get per-doc
+            statuses, e.g. the bulk call raised before responding).
+          * ``set[str]`` — merge only ids in the set (transient failures
+            from ``async_bulk(raise_on_error=False)``).
+
+        Per-id precedence rules:
+          * an id already in the live ``_pending_vector_docs`` was written
+            by a concurrent ``upsert`` while the flush was running; keep
+            that newer payload.
+          * an id already in the live ``_pending_vector_deletes`` was
+            tombstoned by a concurrent ``delete``; respect the delete.
+          * a snapshot delete is suppressed if a concurrent ``upsert`` for
+            the same id is now pending — the upsert wins.
+        """
+        for doc_id, source in docs_snap.items():
+            if retryable is not None and doc_id not in retryable:
+                continue
+            if doc_id in self._pending_vector_docs:
+                continue
+            if doc_id in self._pending_vector_deletes:
+                continue
+            self._pending_vector_docs[doc_id] = source
+        for doc_id in deletes_snap:
+            if retryable is not None and doc_id not in retryable:
+                continue
+            if doc_id in self._pending_vector_docs:
+                continue
+            self._pending_vector_deletes.add(doc_id)
 
     async def query(
         self, query: str, top_k: int, query_embedding: list[float] = None
@@ -2859,9 +3059,10 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             return []
 
     async def index_done_callback(self) -> None:
-        """Refresh index to make recently indexed vectors searchable."""
+        """Flush pending vector ops and refresh the index for k-NN visibility."""
         if not self._index_ready:
             return
+        await self._flush_pending_vector_ops()
         try:
             await self.client.indices.refresh(index=self._index_name)
         except OpenSearchException as e:
@@ -2872,7 +3073,14 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             pass
 
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
-        """Get a vector document by ID."""
+        """Get a vector document by ID, with read-your-writes against the buffer."""
+        if id in self._pending_vector_deletes:
+            return None
+        pending = self._pending_vector_docs.get(id)
+        if pending is not None:
+            doc = {k: v for k, v in pending.items() if k != "vector"}
+            doc["id"] = id
+            return doc
         if not self._index_ready:
             return None
         try:
@@ -2890,38 +3098,73 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             return None
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
-        """Get multiple vector documents by IDs, preserving order."""
+        """Get multiple vector documents by IDs (read-your-writes), preserving order."""
         if not ids:
             return []
-        if not self._index_ready:
-            return [None] * len(ids)
-        try:
-            response = await self.client.mget(index=self._index_name, body={"ids": ids})
-            doc_map = {}
-            for doc in response["docs"]:
-                if doc.get("found"):
-                    data = doc["_source"]
-                    data["id"] = doc["_id"]
-                    doc_map[doc["_id"]] = data
-            return [doc_map.get(id) for id in ids]
-        except OpenSearchException as e:
-            if _is_missing_index_error(e):
-                self._mark_index_missing()
-                return [None] * len(ids)
-            logger.error(f"[{self.workspace}] Error getting vectors by ids: {e}")
-            return [None] * len(ids)
+        # Resolve from buffer first; remaining ids fall through to OpenSearch.
+        buffered: dict[str, dict[str, Any] | None] = {}
+        remaining: list[str] = []
+        for doc_id in ids:
+            if doc_id in self._pending_vector_deletes:
+                buffered[doc_id] = None
+                continue
+            pending = self._pending_vector_docs.get(doc_id)
+            if pending is not None:
+                doc = {k: v for k, v in pending.items() if k != "vector"}
+                doc["id"] = doc_id
+                buffered[doc_id] = doc
+                continue
+            remaining.append(doc_id)
+
+        doc_map: dict[str, dict[str, Any] | None] = {}
+        if remaining and self._index_ready:
+            try:
+                response = await self.client.mget(
+                    index=self._index_name, body={"ids": remaining}
+                )
+                for doc in response["docs"]:
+                    if doc.get("found"):
+                        data = doc["_source"]
+                        data["id"] = doc["_id"]
+                        doc_map[doc["_id"]] = data
+            except OpenSearchException as e:
+                if _is_missing_index_error(e):
+                    self._mark_index_missing()
+                else:
+                    logger.error(
+                        f"[{self.workspace}] Error getting vectors by ids: {e}"
+                    )
+
+        return [
+            buffered[doc_id] if doc_id in buffered else doc_map.get(doc_id)
+            for doc_id in ids
+        ]
 
     async def get_vectors_by_ids(self, ids: list[str]) -> dict[str, list[float]]:
-        """Get only the vector embeddings for given IDs."""
+        """Get vector embeddings for given IDs, with read-your-writes."""
         if not ids:
             return {}
+        result: dict[str, list[float]] = {}
+        remaining: list[str] = []
+        for doc_id in ids:
+            if doc_id in self._pending_vector_deletes:
+                continue
+            pending = self._pending_vector_docs.get(doc_id)
+            if pending is not None and "vector" in pending:
+                result[doc_id] = pending["vector"]
+                continue
+            remaining.append(doc_id)
+
+        if not remaining:
+            return result
         if not self._index_ready:
-            return {}
+            return result
         try:
             response = await self.client.mget(
-                index=self._index_name, body={"ids": ids}, _source_includes=["vector"]
+                index=self._index_name,
+                body={"ids": remaining},
+                _source_includes=["vector"],
             )
-            result = {}
             for doc in response["docs"]:
                 if doc.get("found") and "vector" in doc.get("_source", {}):
                     result[doc["_id"]] = doc["_source"]["vector"]
@@ -2929,63 +3172,54 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
-                return {}
+                return result
             logger.error(f"[{self.workspace}] Error getting vectors: {e}")
-            return {}
+            return result
 
     async def delete(self, ids: list[str]) -> None:
-        """Delete vectors by their IDs."""
+        """Buffer vector deletes for batched flush.
+
+        A delete cancels any pending upsert for the same id; the actual bulk
+        delete is performed by ``_flush_pending_vector_ops`` during the next
+        ``index_done_callback`` / ``finalize`` call.
+        """
         if not ids:
-            return
-        if not self._index_ready:
             return
         if isinstance(ids, set):
             ids = list(ids)
-        try:
-            # No per-operation refresh: search visibility after index_done_callback().
-            actions = [
-                {"_op_type": "delete", "_index": self._index_name, "_id": doc_id}
-                for doc_id in ids
-            ]
-            result = await helpers.async_bulk(
-                self.client, actions, raise_on_error=False
-            )
-            logger.debug(
-                f"[{self.workspace}] Deleted {result[0]} vectors from {self.namespace}"
-            )
-        except OpenSearchException as e:
-            if _is_missing_index_error(e):
-                self._mark_index_missing()
-                return
-            logger.error(f"[{self.workspace}] Error deleting vectors: {e}")
+        for doc_id in ids:
+            self._pending_vector_docs.pop(doc_id, None)
+            self._pending_vector_deletes.add(doc_id)
+        logger.debug(
+            f"[{self.workspace}] Buffered delete for {len(ids)} vectors in {self.namespace}"
+        )
 
     async def delete_entity(self, entity_name: str) -> None:
-        """Delete an entity vector by computing its hash ID."""
-        if not self._index_ready:
-            return
-        try:
-            # No per-operation refresh: search visibility after index_done_callback().
-            entity_id = compute_mdhash_id(entity_name, prefix="ent-")
-            try:
-                await self.client.delete(index=self._index_name, id=entity_id)
-                logger.debug(f"[{self.workspace}] Deleted entity {entity_name}")
-            except NotFoundError as e:
-                if _is_missing_index_error(e):
-                    self._mark_index_missing()
-                    return
-                logger.debug(f"[{self.workspace}] Entity {entity_name} not found")
-        except OpenSearchException as e:
-            if _is_missing_index_error(e):
-                self._mark_index_missing()
-                return
-            logger.error(f"[{self.workspace}] Error deleting entity {entity_name}: {e}")
+        """Buffer an entity vector delete by computing its hash ID."""
+        entity_id = compute_mdhash_id(entity_name, prefix="ent-")
+        self._pending_vector_docs.pop(entity_id, None)
+        self._pending_vector_deletes.add(entity_id)
+        logger.debug(f"[{self.workspace}] Buffered delete for entity {entity_name}")
 
     async def delete_entity_relation(self, entity_name: str) -> None:
-        """Delete all relation vectors where entity appears as src or tgt."""
+        """Delete all relation vectors where entity appears as src or tgt.
+
+        Pending buffered upserts that match are pruned in-memory; persisted
+        rows are removed via the server-side ``delete_by_query``. Other
+        unrelated buffered writes are left in place and will flush normally
+        on the next ``index_done_callback``.
+        """
+        # Prune matching docs from the pending upsert buffer.
+        for doc_id in [
+            k
+            for k, v in self._pending_vector_docs.items()
+            if v.get("src_id") == entity_name or v.get("tgt_id") == entity_name
+        ]:
+            self._pending_vector_docs.pop(doc_id, None)
+
         if not self._index_ready:
             return
         try:
-            # No per-operation refresh: search visibility after index_done_callback().
             body = {
                 "query": {
                     "bool": {
@@ -3012,7 +3246,10 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             )
 
     async def drop(self) -> dict[str, str]:
-        """Delete and recreate the vector index."""
+        """Delete and recreate the vector index, discarding pending buffers."""
+        # Pending writes are meaningless once the index is dropped.
+        self._pending_vector_docs.clear()
+        self._pending_vector_deletes.clear()
         try:
             try:
                 await self.client.indices.delete(index=self._index_name)
