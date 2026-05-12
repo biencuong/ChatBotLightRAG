@@ -2331,6 +2331,7 @@ class _PipelineMixin:
             raise ValueError("MINERU_ENDPOINT is required for MinerU parsing")
         protocol = {
             "upload_url": endpoint,
+            "upload_field_name": os.getenv("MINERU_UPLOAD_FIELD_NAME", "file"),
             "poll_url_template": os.getenv(
                 "MINERU_POLL_ENDPOINT",
                 endpoint + "/{trace_id}",
@@ -2339,6 +2340,7 @@ class _PipelineMixin:
             "id_field": os.getenv("MINERU_ID_FIELD", "trace_id"),
             "status_field": os.getenv("MINERU_STATUS_FIELD", "status"),
             "result_url_field": os.getenv("MINERU_RESULT_URL_FIELD", "result_url"),
+            "result_url_template": os.getenv("MINERU_RESULT_URL_TEMPLATE", ""),
             "content_field": os.getenv("MINERU_CONTENT_FIELD", "content"),
             "success_values": os.getenv(
                 "MINERU_SUCCESS_VALUES",
@@ -2391,25 +2393,48 @@ class _PipelineMixin:
     async def parse_docling(
         self, doc_id: str, file_path: str, content_data: dict[str, Any]
     ) -> dict[str, Any]:
-        endpoint = os.getenv("DOCLING_ENDPOINT", "").strip()
+        endpoint = os.getenv("DOCLING_ENDPOINT", "").strip().rstrip("/")
         if not endpoint:
             raise ValueError("DOCLING_ENDPOINT is required for Docling parsing")
+        # docling-serve mounts paths under a common base. Derive defaults for
+        # poll/result paths from the upload endpoint when the user only sets
+        # DOCLING_ENDPOINT, so out-of-the-box config matches the real spec
+        # (https://docling-project.github.io/docling-serve/usage/). The
+        # rstrip above makes the suffix check tolerant of trailing slashes.
+        upload_suffix = "/v1/convert/file/async"
+        if endpoint.endswith(upload_suffix):
+            base = endpoint[: -len(upload_suffix)]
+            default_poll = base + "/v1/status/poll/{task_id}"
+            default_result_tpl = base + "/v1/result/{task_id}"
+        else:
+            default_poll = endpoint + "/{task_id}"
+            default_result_tpl = ""
         protocol = {
             "upload_url": endpoint,
-            "poll_url_template": os.getenv(
-                "DOCLING_POLL_ENDPOINT",
-                endpoint + "/{task_id}",
-            ),
+            "upload_field_name": os.getenv("DOCLING_UPLOAD_FIELD_NAME", "files"),
+            "poll_url_template": os.getenv("DOCLING_POLL_ENDPOINT", default_poll),
             "poll_method": os.getenv("DOCLING_POLL_METHOD", "GET"),
             "id_field": os.getenv("DOCLING_ID_FIELD", "task_id"),
-            "status_field": os.getenv("DOCLING_STATUS_FIELD", "status"),
+            "status_field": os.getenv("DOCLING_STATUS_FIELD", "task_status"),
             "result_url_field": os.getenv("DOCLING_RESULT_URL_FIELD", "result_url"),
-            "content_field": os.getenv("DOCLING_CONTENT_FIELD", "content"),
+            "result_url_template": os.getenv(
+                "DOCLING_RESULT_URL_TEMPLATE", default_result_tpl
+            ),
+            # docling-serve's /v1/result/{task_id} returns a wrapper JSON:
+            # {"document": {"md_content": "...", "text_content": "...", ...}}.
+            # Default to ``document.md_content`` so the parsed markdown is
+            # extracted; switch to ``document.text_content`` (plain text) or
+            # ``document.html_content`` via this env var for other formats.
+            "content_field": os.getenv(
+                "DOCLING_CONTENT_FIELD", "document.md_content"
+            ),
             "success_values": os.getenv(
                 "DOCLING_SUCCESS_VALUES",
                 "done,success,succeeded,completed,finished",
             ),
-            "failed_values": os.getenv("DOCLING_FAILED_VALUES", "failed,error"),
+            "failed_values": os.getenv(
+                "DOCLING_FAILED_VALUES", "failed,failure,error"
+            ),
             "poll_interval_seconds": float(
                 os.getenv("DOCLING_POLL_INTERVAL_SECONDS", "2")
             ),
@@ -2471,7 +2496,14 @@ class _PipelineMixin:
         id_field = str(protocol.get("id_field", "id"))
         status_field = str(protocol.get("status_field", "status"))
         result_url_field = str(protocol.get("result_url_field", "result_url"))
+        result_url_tpl = str(protocol.get("result_url_template", "")).strip()
         content_field = str(protocol.get("content_field", "content"))
+        # Normalize: an explicit empty string or whitespace-only env value
+        # would otherwise produce an invalid multipart key. Fall back to the
+        # historical default rather than letting the upload fail obscurely.
+        upload_field_name = (
+            str(protocol.get("upload_field_name") or "").strip() or "file"
+        )
         poll_url_tpl = str(protocol.get("poll_url_template", "")).strip()
         poll_method = str(protocol.get("poll_method", "GET")).upper()
         poll_interval = float(protocol.get("poll_interval_seconds", 2.0))
@@ -2495,7 +2527,8 @@ class _PipelineMixin:
         async with httpx.AsyncClient(timeout=timeout) as client:
             with open(file_path, "rb") as f:
                 resp = await client.post(
-                    upload_url, files={"file": (Path(file_path).name, f)}
+                    upload_url,
+                    files={upload_field_name: (Path(file_path).name, f)},
                 )
             if resp.status_code >= 400:
                 raise RuntimeError(
@@ -2526,10 +2559,30 @@ class _PipelineMixin:
 
                 if status_val in success_values:
                     result_url = get_by_path(poll_payload, result_url_field)
+                    if not result_url and result_url_tpl:
+                        result_url = result_url_tpl.format(
+                            task_id=task_id, trace_id=task_id, id=task_id
+                        )
                     if result_url:
                         dl = await client.get(str(result_url))
                         dl.raise_for_status()
-                        return dl.text
+                        raw_text = dl.text
+                        # docling-serve's /v1/result/{task_id} returns a JSON
+                        # wrapper ({"document": {"md_content": ...}, ...}),
+                        # not the parsed body. Extract via content_field when
+                        # the response parses as JSON; otherwise fall through
+                        # to the raw text (plain-text result endpoints, e.g.
+                        # the test mock and some MinerU deployments).
+                        if content_field:
+                            try:
+                                parsed = json.loads(raw_text)
+                            except (ValueError, TypeError):
+                                parsed = None
+                            if isinstance(parsed, (dict, list)):
+                                extracted = get_by_path(parsed, content_field)
+                                if isinstance(extracted, str) and extracted:
+                                    return extracted
+                        return raw_text
                     content_val = get_by_path(poll_payload, content_field)
                     return str(content_val) if content_val else None
                 if status_val in failed_values:
